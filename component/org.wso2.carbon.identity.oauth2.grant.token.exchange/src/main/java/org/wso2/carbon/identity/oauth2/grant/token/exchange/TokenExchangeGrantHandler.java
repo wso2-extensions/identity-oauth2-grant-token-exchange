@@ -560,8 +560,21 @@ public class TokenExchangeGrantHandler extends AbstractAuthorizationGrantHandler
         String jwtIssuer = claimsSet.getIssuer();
         IdentityProvider identityProvider = getIdentityProvider(tokReqMsgCtx, jwtIssuer, tenantDomain);
 
+        boolean isOrganizationLocalToken = Constants.LOCAL_IDP_NAME.equals(identityProvider.getIdentityProviderName())
+                && isOrganization(tenantDomain);
+        String issuerTenantDomain = tenantDomain;
+        if (isOrganizationLocalToken) {
+            /*
+             An actor token of a sub organization application is issued and signed by the organization configured as
+             the token issuer of the application. Resolve that organization, validating the issuer of the token against
+             it, as for the subject token.
+            */
+            issuerTenantDomain = TokenExchangeUtils.resolveIssuerTenantDomain(jwtIssuer,
+                    resolveActorClientId(claimsSet), tenantDomain);
+        }
+
         try {
-            if (validateSignature(signedJWT, identityProvider, tenantDomain)) {
+            if (validateSignature(signedJWT, identityProvider, issuerTenantDomain)) {
                 log.debug("Signature/MAC validated successfully for actor token.");
             } else {
                 handleException(OAuth2ErrorCodes.INVALID_REQUEST, "Signature or Message Authentication "
@@ -574,8 +587,13 @@ public class TokenExchangeGrantHandler extends AbstractAuthorizationGrantHandler
         // Check the validity of the JWT
         checkJWTValidity(claimsSet);
 
-        // Validate the issuer of the actor token
-        validateTokenIssuer(jwtIssuer, tenantDomain);
+        /*
+         Validate the issuer of the actor token. The issuer of a sub organization token was validated against the
+         token issuer of its application when resolving the issuer organization.
+        */
+        if (!isOrganizationLocalToken) {
+            validateTokenIssuer(jwtIssuer, tenantDomain);
+        }
 
         // Verify the actor subject resolves to a registered, active user.
         validateActorSubject(tokReqMsgCtx, actorTokenSubject, claimsSet);
@@ -733,15 +751,7 @@ public class TokenExchangeGrantHandler extends AbstractAuthorizationGrantHandler
         }
 
         // Resolve the client id from the actor token
-        String clientId = actorClaimsSet.getClaim(AZP) != null ? actorClaimsSet.getClaim(AZP).toString() : null;
-        if (StringUtils.isBlank(clientId)) {
-            clientId = actorClaimsSet.getClaim(SUBJECT_TOKEN_CLIENT_ID) != null ?
-                    actorClaimsSet.getClaim(SUBJECT_TOKEN_CLIENT_ID).toString() : null;
-        }
-        if (StringUtils.isBlank(clientId)) {
-            handleException(OAuth2ErrorCodes.INVALID_REQUEST,
-                    "Unable to resolve the client id from the given Actor Token");
-        }
+        String clientId = resolveActorClientId(actorClaimsSet);
 
         String tenantDomain = tokReqMsgCtx.getOauth2AccessTokenReqDTO().getTenantDomain();
         String userName;
@@ -1096,13 +1106,7 @@ public class TokenExchangeGrantHandler extends AbstractAuthorizationGrantHandler
         boolean isLocalIdentityProvider = Constants.LOCAL_IDP_NAME.equals(identityProvider.
                 getIdentityProviderName());
 
-        boolean isOrganization;
-        try {
-            isOrganization = OrganizationManagementUtil.isOrganization(tenantDomain);
-        } catch (OrganizationManagementException e) {
-            throw new IdentityOAuth2Exception("Error while checking whether the given tenant : " + tenantDomain +
-                    " is an organization", e);
-        }
+        boolean isOrganization = isOrganization(tenantDomain);
 
         String issuerTenantDomain = tenantDomain;
         /*
@@ -1233,5 +1237,37 @@ public class TokenExchangeGrantHandler extends AbstractAuthorizationGrantHandler
         checkExpirationTime(claimsSet.getExpirationTime(), currentTimeInMillis, timeStampSkewMillis);
         checkNotBeforeTime(claimsSet.getNotBeforeTime(), currentTimeInMillis, timeStampSkewMillis);
         validateIssuedAtTime(claimsSet.getIssueTime(), currentTimeInMillis, timeStampSkewMillis, validityPeriodInMin);
+    }
+
+    /**
+     * Resolves the client id of the application an actor token was issued to, from the azp claim, or the client_id
+     * claim when azp is not present.
+     *
+     * @param actorClaimsSet Claims of the actor token.
+     * @return Client id of the application.
+     * @throws IdentityOAuth2Exception If neither claim is present.
+     */
+    private String resolveActorClientId(JWTClaimsSet actorClaimsSet) throws IdentityOAuth2Exception {
+
+        String clientId = actorClaimsSet.getClaim(AZP) != null ? actorClaimsSet.getClaim(AZP).toString() : null;
+        if (StringUtils.isBlank(clientId)) {
+            clientId = actorClaimsSet.getClaim(SUBJECT_TOKEN_CLIENT_ID) != null ?
+                    actorClaimsSet.getClaim(SUBJECT_TOKEN_CLIENT_ID).toString() : null;
+        }
+        if (StringUtils.isBlank(clientId)) {
+            handleException(OAuth2ErrorCodes.INVALID_REQUEST,
+                    "Unable to resolve the client id from the given Actor Token");
+        }
+        return clientId;
+    }
+
+    private boolean isOrganization(String tenantDomain) throws IdentityOAuth2Exception {
+
+        try {
+            return OrganizationManagementUtil.isOrganization(tenantDomain);
+        } catch (OrganizationManagementException e) {
+            throw new IdentityOAuth2Exception("Error while checking whether the given tenant : " + tenantDomain +
+                    " is an organization", e);
+        }
     }
 }

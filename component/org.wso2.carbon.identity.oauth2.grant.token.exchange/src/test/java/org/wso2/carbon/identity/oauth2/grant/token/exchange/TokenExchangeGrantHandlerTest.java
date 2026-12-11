@@ -97,6 +97,9 @@ public class TokenExchangeGrantHandlerTest {
     private static final String CLIENT_ID = "7N7vQHZbJtPnzegtGXJvvwDL4wca0";
     private static final String ACTOR_CLIENT_ID = "actor-app-client-id";
     private static final String ACTOR_SUBJECT_ID = "f3e12a77-9c4b-4d82-ae61-8b3c24f19e05";
+    private static final String SUB_ORG_TENANT_DOMAIN = "b1d4c5a2-7e3f-4a8b-9c1d-2e3f4a5b6c7d";
+    private static final String SUB_ORG_ISSUER = "https://localhost:9443/t/carbon.super/o/" + SUB_ORG_TENANT_DOMAIN +
+            "/oauth2/token";
     private static final String FAPI2_TENANT_DOMAIN = "fapi2.com";
     private static final String FAPI2_ISSUER = "https://localhost:9443/t/fapi2.com";
     private static final String FAPI2_RESIDENT_IDP_ENTITY_ID = "https://localhost:9443/t/fapi2.com/oauth2/token";
@@ -934,10 +937,102 @@ public class TokenExchangeGrantHandlerTest {
         }
     }
 
+    /**
+     * Rows: actor token issuer, tenant domain that signed the token, tenant domain resolved from the token issuer of
+     * the actor application (null when the issuer does not match that application), claim carrying the actor
+     * application's client id, whether the actor token is accepted.
+     */
+    @DataProvider(name = "organizationActorTokenData")
+    public Object[][] organizationActorTokenData() {
+
+        return new Object[][]{
+                // The application uses the sub organization as its token issuer.
+                {SUB_ORG_ISSUER, SUB_ORG_TENANT_DOMAIN, SUB_ORG_TENANT_DOMAIN, "client_id", true},
+                // The application uses the root organization as its token issuer.
+                {ISSUER, "carbon.super", "carbon.super", "client_id", true},
+                // The client id of the actor application is resolved from azp when present.
+                {SUB_ORG_ISSUER, SUB_ORG_TENANT_DOMAIN, SUB_ORG_TENANT_DOMAIN, "azp", true},
+                // The token was issued by the sub organization, but the application now uses another token issuer.
+                {SUB_ORG_ISSUER, SUB_ORG_TENANT_DOMAIN, null, "client_id", false},
+        };
+    }
+
+    @Test(dataProvider = "organizationActorTokenData",
+            description = "A sub organization actor token is verified against the organization that issued it.")
+    public void testValidateDelegationActorTokenInOrganization(String actorTokenIssuer, String signingTenantDomain,
+                                                               String issuerTenantDomain, String clientIdClaim,
+                                                               boolean expected)
+            throws Exception {
+
+        Instant now = Instant.now();
+        SignedJWT actorToken = signJWT(KeyPairGenerator.getInstance("RSA").generateKeyPair(),
+                new JWTClaimsSet.Builder()
+                        .issuer(actorTokenIssuer)
+                        .subject(ACTOR_SUBJECT_ID)
+                        .audience(ACTOR_CLIENT_ID)
+                        .issueTime(Date.from(now))
+                        .expirationTime(Date.from(now.plusSeconds(3600)))
+                        .notBeforeTime(Date.from(now))
+                        .claim(clientIdClaim, ACTOR_CLIENT_ID)
+                        .build());
+        IdentityProvider localIdp = new IdentityProvider();
+        localIdp.setIdentityProviderName(Constants.LOCAL_IDP_NAME);
+        organizationManagementUtil.when(() -> OrganizationManagementUtil.isOrganization(SUB_ORG_TENANT_DOMAIN))
+                .thenReturn(true);
+        tokenExchangeUtils.when(() -> TokenExchangeUtils.getSignedJWT(actorToken.serialize())).thenReturn(actorToken);
+        tokenExchangeUtils.when(() -> TokenExchangeUtils.getClaimSet(actorToken))
+                .thenReturn(actorToken.getJWTClaimsSet());
+        tokenExchangeUtils.when(() -> TokenExchangeUtils.getIDP(actorTokenIssuer, SUB_ORG_TENANT_DOMAIN))
+                .thenReturn(localIdp);
+        if (issuerTenantDomain != null) {
+            tokenExchangeUtils.when(() -> TokenExchangeUtils.resolveIssuerTenantDomain(actorTokenIssuer,
+                    ACTOR_CLIENT_ID, SUB_ORG_TENANT_DOMAIN)).thenReturn(issuerTenantDomain);
+        } else {
+            tokenExchangeUtils.when(() -> TokenExchangeUtils.resolveIssuerTenantDomain(actorTokenIssuer,
+                    ACTOR_CLIENT_ID, SUB_ORG_TENANT_DOMAIN)).thenThrow(new IdentityOAuth2Exception(
+                    "The issuer in the client application does not match with the JWT issuer."));
+        }
+        // The token verifies only against the key of the organization that signed it.
+        tokenExchangeUtils.when(() -> TokenExchangeUtils.validateSignature(Mockito.eq(actorToken),
+                Mockito.eq(localIdp), Mockito.anyString())).thenReturn(false);
+        tokenExchangeUtils.when(() -> TokenExchangeUtils.validateSignature(actorToken, localIdp,
+                signingTenantDomain)).thenReturn(true);
+        oAuth2Util.when(() -> OAuth2Util.isJWT(actorToken.serialize())).thenReturn(true);
+        AuthenticatedUser actorUser = new AuthenticatedUser();
+        actorUser.setUserName("actorUser");
+        oAuth2Util.when(() -> OAuth2Util.getAuthenticatedUserFromSubjectIdentifier(
+                        Mockito.anyString(), Mockito.nullable(String.class), Mockito.anyString()))
+                .thenReturn(actorUser);
+
+        OAuth2AccessTokenReqDTO reqDTO = new OAuth2AccessTokenReqDTO();
+        reqDTO.setClientId(CLIENT_ID);
+        reqDTO.setTenantDomain(SUB_ORG_TENANT_DOMAIN);
+        OAuthTokenReqMessageContext ctx = new OAuthTokenReqMessageContext(reqDTO);
+        Map<String, String> requestParams = new HashMap<>();
+        requestParams.put(Constants.TokenExchangeConstants.ACTOR_TOKEN, actorToken.serialize());
+        requestParams.put(Constants.TokenExchangeConstants.ACTOR_TOKEN_TYPE,
+                Constants.TokenExchangeConstants.ACCESS_TOKEN_TYPE);
+        Method validateActorToken = TokenExchangeGrantHandler.class.getDeclaredMethod(
+                "validateActorTokenForDelegation", OAuthTokenReqMessageContext.class, Map.class, String.class,
+                Map.class);
+        validateActorToken.setAccessible(true);
+        try {
+            validateActorToken.invoke(tokenExchangeGrantHandler, ctx, requestParams, SUB_ORG_TENANT_DOMAIN, null);
+            Assert.assertTrue(expected, "The actor token should be rejected: " + actorTokenIssuer);
+        } catch (InvocationTargetException e) {
+            Assert.assertFalse(expected, "The actor token should be accepted: " + e.getCause());
+            Assert.assertTrue(e.getCause() instanceof IdentityOAuth2Exception);
+        } finally {
+            organizationManagementUtil.when(() -> OrganizationManagementUtil.isOrganization(SUB_ORG_TENANT_DOMAIN))
+                    .thenReturn(false);
+        }
+    }
+
     @AfterTest
     public void close() {
 
         tokenExchangeUtils.close();
         organizationManagementUtil.close();
+        oAuth2Util.close();
     }
 }

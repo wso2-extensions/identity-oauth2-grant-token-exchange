@@ -22,12 +22,20 @@ import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+import org.wso2.carbon.base.CarbonBaseConstants;
+import org.wso2.carbon.context.PrivilegedCarbonContext;
 import org.wso2.carbon.identity.core.util.IdentityUtil;
+import org.wso2.carbon.identity.oauth.dao.OAuthAppDO;
+import org.wso2.carbon.identity.oauth2.IdentityOAuth2ClientException;
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
+import org.wso2.carbon.identity.oauth2.config.models.IssuerDetails;
+import org.wso2.carbon.identity.oauth2.config.utils.OAuth2OIDCConfigOrgUsageScopeUtils;
 import org.wso2.carbon.identity.oauth2.grant.token.exchange.Constants;
+import org.wso2.carbon.identity.oauth2.util.OAuth2Util;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Paths;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
@@ -41,7 +49,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
- * Unit tests for {@link TokenExchangeUtils} certificate validity handling.
+ * Unit tests for {@link TokenExchangeUtils}.
  */
 public class TokenExchangeUtilsTest {
 
@@ -155,6 +163,74 @@ public class TokenExchangeUtilsTest {
                 throw (Exception) cause;
             }
             throw e;
+        }
+    }
+
+    private static final String ROOT_TENANT_DOMAIN = "carbon.super";
+    private static final String ORG_TENANT_DOMAIN = "b1d4c5a2-7e3f-4a8b-9c1d-2e3f4a5b6c7d";
+    private static final String ORG_ISSUER = "https://localhost:9443/t/carbon.super/o/" + ORG_TENANT_DOMAIN +
+            "/oauth2/token";
+    private static final String ROOT_ISSUER = "https://localhost:9443/oauth2/token";
+    private static final String CLIENT_ID = "org-app-client-id";
+
+    /**
+     * Rows: JWT issuer, issuer tenant domain configured on the app (null when the app has no token issuer
+     * configured), expected tenant domain (null when the token must be rejected).
+     */
+    @DataProvider(name = "issuerTenantDomainData")
+    public Object[][] issuerTenantDomainData() {
+
+        return new Object[][]{
+                // The app uses the organization as its token issuer.
+                {ORG_ISSUER, ORG_TENANT_DOMAIN, ORG_TENANT_DOMAIN},
+                // The app uses the root organization as its token issuer.
+                {ROOT_ISSUER, ROOT_TENANT_DOMAIN, ROOT_TENANT_DOMAIN},
+                // The JWT issuer does not match the token issuer configured on the app.
+                {ROOT_ISSUER, ORG_TENANT_DOMAIN, null},
+                // No token issuer configured: the token is issued and signed by the root tenant of the request.
+                {ROOT_ISSUER, null, ROOT_TENANT_DOMAIN},
+                // No token issuer configured, and the JWT issuer is not the root tenant's issuer.
+                {ORG_ISSUER, null, null},
+        };
+    }
+
+    @Test(dataProvider = "issuerTenantDomainData",
+            description = "The tenant domain that issued and signed a token of an organization application.")
+    public void testResolveIssuerTenantDomain(String jwtIssuer, String configuredIssuerTenantDomain,
+                                              String expectedTenantDomain) throws Exception {
+
+        OAuthAppDO oAuthAppDO = new OAuthAppDO();
+        if (configuredIssuerTenantDomain != null) {
+            IssuerDetails issuerDetails = new IssuerDetails();
+            issuerDetails.setIssuerTenantDomain(configuredIssuerTenantDomain);
+            oAuthAppDO.setIssuerDetails(issuerDetails);
+        }
+        String carbonHome = Paths.get(System.getProperty("user.dir"), "target", "test-classes").toString();
+        System.setProperty(CarbonBaseConstants.CARBON_HOME, carbonHome);
+        System.setProperty(CarbonBaseConstants.CARBON_CONFIG_DIR_PATH, Paths.get(carbonHome, "conf").toString());
+        try (MockedStatic<OAuth2Util> oAuth2Util = mockStatic(OAuth2Util.class);
+             MockedStatic<OAuth2OIDCConfigOrgUsageScopeUtils> issuerUtils =
+                     mockStatic(OAuth2OIDCConfigOrgUsageScopeUtils.class)) {
+            oAuth2Util.when(() -> OAuth2Util.getAppInformationByClientId(CLIENT_ID, ORG_TENANT_DOMAIN))
+                    .thenReturn(oAuthAppDO);
+            oAuth2Util.when(() -> OAuth2Util.getIdTokenIssuer(ROOT_TENANT_DOMAIN)).thenReturn(ROOT_ISSUER);
+            issuerUtils.when(() -> OAuth2OIDCConfigOrgUsageScopeUtils.getIssuerLocation(ORG_TENANT_DOMAIN))
+                    .thenReturn(ORG_ISSUER);
+            issuerUtils.when(() -> OAuth2OIDCConfigOrgUsageScopeUtils.getIssuerLocation(ROOT_TENANT_DOMAIN))
+                    .thenReturn(ROOT_ISSUER);
+            PrivilegedCarbonContext.startTenantFlow();
+            try {
+                // The root tenant of the organization, as on a token request to the organization.
+                PrivilegedCarbonContext.getThreadLocalCarbonContext().setTenantDomain(ROOT_TENANT_DOMAIN);
+                String tenantDomain = TokenExchangeUtils.resolveIssuerTenantDomain(jwtIssuer, CLIENT_ID,
+                        ORG_TENANT_DOMAIN);
+                Assert.assertNotNull(expectedTenantDomain, "The token should be rejected: " + jwtIssuer);
+                Assert.assertEquals(tenantDomain, expectedTenantDomain);
+            } catch (IdentityOAuth2ClientException e) {
+                Assert.assertNull(expectedTenantDomain, "The token should be accepted: " + e.getMessage());
+            } finally {
+                PrivilegedCarbonContext.endTenantFlow();
+            }
         }
     }
 }
